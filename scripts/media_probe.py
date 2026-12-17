@@ -2,9 +2,11 @@
 """Pure-stdlib media probe, SVG/CSS inspector, asset inliner, and renderer helper."""
 from __future__ import annotations
 
-import base64, hashlib, importlib.util, math, os, re, shutil, struct, subprocess, sys, unicodedata, zlib
+from svg_assets import inline_svg_assets, instances
+import hashlib, importlib.util, math, os, re, shutil, struct, subprocess, sys, unicodedata, zlib
 from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -31,7 +33,7 @@ def norm_text(text: str) -> str:
     for d in ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015", "\u2212"): s = s.replace(d, "-")
     return re.sub(r"\s+", "", s)
 def norm_hex(color: str | None) -> str | None:
-    if not color: return None
+    if not isinstance(color, str) or not color: return None
     c = color.strip().lower()
     if not c or c in ("none", "transparent", "currentcolor", "inherit", "initial", "unset") or c.startswith("url("): return None
     if c in CSS_NAMED_COLORS: return CSS_NAMED_COLORS[c]
@@ -135,17 +137,27 @@ def _summarize_pixels(w: int, h: int, get_rgba) -> dict:
             sampled += 1
             if abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) > 36: non_bg += 1; rh[y] += 1; ch[x] += 1
             if (r > 240 and g > 240 and b > 240) or (r < 20 and g < 20 and b < 20): continue
-            acc = buckets.setdefault((r >> 4, g >> 4, b >> 4), [0, 0, 0, 0])
+            acc = buckets.setdefault((r >> 4, g >> 4, b >> 4), [0, 0, 0, 0, w, h, 0, 0])
             acc[0] += r; acc[1] += g; acc[2] += b; acc[3] += 1
+            acc[4], acc[5] = min(acc[4], x), min(acc[5], y)
+            acc[6], acc[7] = max(acc[6], x), max(acc[7], y)
     top = sorted(buckets.values(), key=lambda v: v[3], reverse=True)[:8]
     palette = [f"#{v[0] // v[3]:02X}{v[1] // v[3]:02X}{v[2] // v[3]:02X}" for v in top]
+    # Bounding boxes cover all samples of a bucket, including disconnected patches.
+    samples = math.ceil(w / step) * math.ceil(h / step)
+    regions = [
+        {"hex": color, "area_fraction": round(v[3] / samples, 4),
+         "bounds": [round(v[4]/w, 3), round(v[5]/h, 3),
+                    round(min(w, v[6]+step)/w, 3), round(min(h, v[7]+step)/h, 3)]}
+        for color, v in zip(palette, top)
+    ]
     non_bg_ratio = round(non_bg / max(1, sampled), 4)
     bg_is_blank = (bg[0] > 240 and bg[1] > 240 and bg[2] > 240) or (bg[0] < 20 and bg[1] < 20 and bg[2] < 20)
     blank_or_corrupt = bool(sampled == 0 or (bg_is_blank and non_bg_ratio < 0.005))
     hint = "horizontal_flow" if w >= h * 1.25 else ("vertical_flow" if h >= w * 1.2 else "balanced_grid")
     return {"probe_status": "ok", "width": w, "height": h, "aspect_ratio": round(w / h, 3),
             "background_hex": f"#{bg[0]:02X}{bg[1]:02X}{bg[2]:02X}", "palette_hex_top": palette,
-            "layout_hint": hint, "active_row_bands": len(rh), "active_col_bands": len(ch),
+            "color_regions": regions, "layout_hint": hint, "active_row_bands": len(rh), "active_col_bands": len(ch),
             "non_bg_ratio": non_bg_ratio, "color_bucket_count": len(buckets), "blank_or_corrupt": blank_or_corrupt}
 
 def probe_png(path: Path) -> dict:
@@ -204,10 +216,12 @@ def probe_svg(path: Path) -> dict:
     risky_cls = sorted(set(re.findall(r"\.(?:cls-\d+|st\d+)\b", css_text)))
     dup_cls = sorted(k for k, cnt in Counter(re.findall(r"\.([A-Za-z0-9_-]+)\s*(?:,|\{)", css_text)).items() if cnt > 1)
     host_colors, all_colors, effective_colors, css_fonts, style_blocks = [], [], [], [], []
-    fonts, host_fonts, texts, image_refs, marker_ids = [], [], [], [], []
+    fonts, host_fonts, image_refs, marker_ids, arrows = [], [], [], [], []
     font_sizes, stroke_widths, text_boxes, geom_issues = set(), set(), [], []
     bg_hex = norm_hex(parse_inline_style(root.attrib.get("style", "")).get("background-color") or parse_inline_style(root.attrib.get("style", "")).get("background") or root.attrib.get("fill"))
-    asset_cnt, node_cnt, used_ref_set = Counter(), Counter(), set(refs)
+    active = instances(root, css_text, info)
+    info["has_cjk_text"] = any(CJK_RE.search(s) for s in info["text_list"])
+    used_ref_set = set(refs)
     act_cls, act_ids, act_tags, host_cls, host_ids, host_tags = set(), set(), set(), set(), set(), set()
     def _fnum(v: str | None) -> float | None:
         try: return float(re.sub(r"(?:px|pt)$", "", (v or "").strip(), flags=re.I)) if v else None
@@ -217,22 +231,19 @@ def probe_svg(path: Path) -> dict:
         if re.search(r"\b(?:rotate|scale|skew|matrix)\b", tr, re.I): return None
         m = re.findall(r"translate\(\s*([+-]?\d+(?:\.\d+)?)(?:[\s,]+([+-]?\d+(?:\.\d+)?))?\s*\)", tr, re.I)
         return (sum(float(a) for a, _ in m), sum(float(b or 0) for _, b in m)) if m else (0.0, 0.0)
-    def walk(el: ET.Element, in_defs: bool, defs_active: bool, a_seen: set[str], n_seen: set[str], tx: float, ty: float, geom_ok: bool) -> None:
+    def walk(el: ET.Element, in_defs: bool, defs_active: bool, tx: float, ty: float, geom_ok: bool) -> None:
         nonlocal bg_hex
         tag = strip_ns(el.tag)
-        cur_defs = in_defs or (tag == "defs")
-        cur_active = defs_active or (in_defs and el.attrib.get("id") in used_ref_set)
+        cur_defs = in_defs or tag in ("defs", "symbol", "marker")
+        cur_active = defs_active or (tag in ("marker", "pattern") and el.get("id") in used_ref_set)
         if tag == "marker" and (mid := el.attrib.get("id")): marker_ids.append(mid)
         if tag == "style" and el.text: style_blocks.append((cur_defs, el.text))
-        if not cur_defs or cur_active:
+        if el in active or cur_active:
             act_tags.add(tag); act_cls.update(el.attrib.get("class", "").split())
             if eid := el.attrib.get("id"): act_ids.add(eid)
-        if not cur_defs:
+        if not cur_defs and el in active:
             host_tags.add(tag); host_cls.update(el.attrib.get("class", "").split())
             if eid := el.attrib.get("id"): host_ids.add(eid)
-        aid, nid = el.attrib.get("data-asset-id"), el.attrib.get("data-node-id")
-        if aid and aid not in a_seen: asset_cnt[aid] += 1; a_seen = a_seen | {aid}
-        if nid and nid not in n_seen: node_cnt[nid] += 1; n_seen = n_seen | {nid}
         st = parse_inline_style(el.attrib.get("style", ""))
         ff = el.attrib.get("font-family") or st.get("font-family")
         if ff:
@@ -244,19 +255,29 @@ def probe_svg(path: Path) -> dict:
             stroke_widths.add(round(sw, 2))
         td = _tr_delta(el.attrib.get("transform")) if geom_ok else None
         cur_ok, cx, cy = (td is not None), tx + (td[0] if td else 0.0), ty + (td[1] if td else 0.0)
+        if (cur_ok and not cur_defs and el in active and el.get("data-from") and el.get("data-to")
+                and (el.get("marker-end") or st.get("marker-end")) and not (el.get("marker-start") or st.get("marker-start"))):
+            d = el.get("d", "").strip()
+            if tag == "line":
+                pts = [_fnum(el.get(k, "0")) for k in ("x1", "y1", "x2", "y2")]
+            elif tag == "path" and re.fullmatch(r"M[-+.\d,\s]+L[-+.\d,\s]+", d):
+                pts = [_fnum(s) for s in re.split(r"[\s,L]+", d[1:].strip())]
+            else:
+                pts = []
+            if len(pts) == 4 and None not in pts:
+                arrows.append((el.get("data-from"), el.get("data-to"), pts[2]-pts[0], pts[3]-pts[1]))
         if not cur_defs and tag == "rect" and cur_ok and vb_box[2] > 0 and vb_box[3] > 0:
             rx, ry, rw, rh = _fnum(el.attrib.get("x")) or 0.0, _fnum(el.attrib.get("y")) or 0.0, _fnum(el.attrib.get("width")) or 0.0, _fnum(el.attrib.get("height")) or 0.0
             if not bg_hex and rw >= vb_box[2] * 0.8 and rh >= vb_box[3] * 0.8:
                 bg_hex = norm_hex(el.attrib.get("fill") or st.get("fill"))
             if rw > 0 and rh > 0 and (cx + rx < vb_box[0] - 10 or cy + ry < vb_box[1] - 10 or cx + rx + rw > vb_box[0] + vb_box[2] + 10 or cy + ry + rh > vb_box[1] + vb_box[3] + 10):
                 geom_issues.append(f"rect out of viewBox at ({cx+rx:.0f},{cy+ry:.0f},{rw:.0f}x{rh:.0f})")
-        if tag in ("text", "tspan"):
+        if tag == "text" and el in active:
             txt = "".join(el.itertext()).strip()
             if txt:
-                texts.append(txt)
-                if CJK_RE.search(txt): info["has_cjk_text"] = True
                 if not cur_defs and tag == "text" and cur_ok and vb_box[2] > 0 and vb_box[3] > 0:
-                    lines = ["".join(sp.itertext()).strip() for sp in el if strip_ns(sp.tag) == "tspan"] or [txt]
+                    lines = ["".join(sp.itertext()).strip() for sp in el if strip_ns(sp.tag) == "tspan" and (sp.get("x") or sp.get("dy"))]
+                    lines = [ln for ln in lines if ln] or [txt]
                     tfs = fs or 12.0
                     est_w = max(sum(tfs * (0.95 if ord(ch) > 127 else 0.58) for ch in ln) for ln in lines if ln)
                     px, py = cx + (_fnum(el.attrib.get("x")) or 0.0), cy + (_fnum(el.attrib.get("y")) or 0.0)
@@ -266,15 +287,15 @@ def probe_svg(path: Path) -> dict:
                     if x0 < vb_box[0] - 10 or y0 < vb_box[1] - 10 or x1 > vb_box[0] + vb_box[2] + 10 or y1 > vb_box[1] + vb_box[3] + 10:
                         geom_issues.append(f"text out of viewBox ({x0:.0f},{y0:.0f}..{x1:.0f},{y1:.0f}): {txt[:20]}")
                     text_boxes.append((x0, y0, x1, y1, txt[:20]))
-        if tag == "image" and get_href(el): image_refs.append(get_href(el))
+        if tag == "image" and el in active and get_href(el): image_refs.append(get_href(el))
         for cname in ("fill", "stroke", "stop-color"):
             hx = norm_hex(el.attrib.get(cname) or st.get(cname))
             if hx:
                 all_colors.append(hx)
-                if tag != "stop" and (not cur_defs or cur_active): effective_colors.append(hx)
-                if not cur_defs and tag not in ("stop", "image"): host_colors.append(hx)
-        for child in el: walk(child, cur_defs, cur_active, a_seen, n_seen, cx, cy, cur_ok)
-    walk(root, False, False, set(), set(), 0.0, 0.0, True)
+                if tag != "stop" and (el in active or cur_active): effective_colors.append(hx)
+                if not cur_defs and el in active and tag not in ("stop", "image"): host_colors.append(hx)
+        for child in el: walk(child, cur_defs, cur_active, cx, cy, cur_ok)
+    walk(root, False, False, 0.0, 0.0, True)
     for i in range(len(text_boxes)):
         ax0, ay0, ax1, ay1, at = text_boxes[i]
         for bx0, by0, bx1, by1, bt in text_boxes[i + 1:]:
@@ -288,8 +309,8 @@ def probe_svg(path: Path) -> dict:
         return False
     for in_defs_st, raw_css in style_blocks:
         for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", raw_css, flags=re.DOTALL)):
-            use_eff = (not in_defs_st) or _hits(sel, act_cls, act_ids, act_tags)
-            use_host = (not in_defs_st) or _hits(sel, host_cls, host_ids, host_tags)
+            use_eff = _hits(sel, act_cls, act_ids, act_tags)
+            use_host = _hits(sel, host_cls, host_ids, host_tags)
             for prop, val in re.findall(r"([a-zA-Z-]+)\s*:\s*([^;}{]+)", body):
                 p = prop.strip().lower()
                 if p in ("fill", "stroke", "stop-color") and (hx := norm_hex(val)):
@@ -302,51 +323,11 @@ def probe_svg(path: Path) -> dict:
                  "duplicate_ids": sorted(dup_ids), "dangling_refs": sorted(set(r for r in refs if r not in id_set)),
                  "risky_classes": risky_cls, "duplicate_css_classes": dup_cls, "host_colors": sorted(set(host_colors)),
                  "all_colors": sorted(set(all_colors)), "effective_colors": sorted(set(effective_colors)),
-                 "text_list": texts, "fonts": list(dict.fromkeys(css_fonts + fonts)), "host_fonts": list(dict.fromkeys(host_fonts)),
+                 "fonts": list(dict.fromkeys(css_fonts + fonts)), "host_fonts": list(dict.fromkeys(host_fonts)),
                  "font_sizes": sorted(font_sizes), "stroke_widths": sorted(stroke_widths), "marker_ids": list(dict.fromkeys(marker_ids)),
                  "background_hex": bg_hex, "namespace_collision_risk": ns_risk, "geometry_issues": geom_issues[:8],
-                 "image_refs": image_refs, "asset_id_counts": dict(asset_cnt), "node_id_counts": dict(node_cnt)})
+                  "image_refs": image_refs, "arrows": arrows})
     return info
-
-
-def inline_svg_assets(svg_path: Path, max_bytes: int = 256 * 1024, fallback_dirs: list[Path] | None = None) -> dict:
-    mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
-    text = svg_path.read_text(encoding="utf-8-sig")
-    inlined, copied_large, skipped_large = 0, 0, []
-
-    def _find_target(val: str) -> tuple[Path, bool]:
-        primary = (svg_path.parent / val).resolve()
-        if primary.exists() and primary.stat().st_size > 0: return primary, True
-        for d in (fallback_dirs or []):
-            for cand in ((d / val).resolve(), (d / Path(val).name).resolve()):
-                if cand.exists() and cand.stat().st_size > 0: return cand, False
-        return primary, True
-
-    def repl_img(m_tag: re.Match) -> str:
-        if not m_tag.group(1): return m_tag.group(0)
-        def repl_href(m_attr: re.Match) -> str:
-            nonlocal inlined, copied_large
-            attr_name, quote, val = m_attr.group(1), m_attr.group(2), m_attr.group(3)
-            if val.startswith(("data:", "#")) or "://" in val: return m_attr.group(0)
-            target, is_primary = _find_target(val)
-            ext = target.suffix.lower()
-            if ext not in mime_map or not target.exists() or target.stat().st_size == 0: return m_attr.group(0)
-            if target.stat().st_size > max_bytes:
-                if not is_primary:
-                    dst = (svg_path.parent / "assets" / target.name).resolve()
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    if not dst.exists(): shutil.copy2(target, dst)
-                    copied_large += 1
-                    return f"{attr_name}={quote}assets/{target.name}{quote}"
-                skipped_large.append(val); return m_attr.group(0)
-            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
-            inlined += 1
-            return f"{attr_name}={quote}data:{mime_map[ext]};base64,{b64}{quote}"
-        return re.sub(r"((?:xlink:)?href)\s*=\s*([\"'])([^\"']+)\2", repl_href, m_tag.group(1))
-
-    new_text = re.sub(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>|(<image\b[^>]*>)", repl_img, text, flags=re.DOTALL)
-    if new_text != text: svg_path.write_text(new_text, encoding="utf-8")
-    return {"inlined": inlined, "copied_large": copied_large, "skipped_large": skipped_large}
 
 
 def probe_env(resources_yaml_text: str = "") -> dict:
@@ -377,7 +358,24 @@ def probe_env(resources_yaml_text: str = "") -> dict:
 
 def render_svg_to_png(svg_path: Path, png_path: Path, renderer: str | None) -> tuple[bool, str]:
     if not renderer: return False, "no renderer available"
-    png_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        png_path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=png_path.parent) as tmp:
+            preview = Path(tmp)/"preview.png"
+            ok, message = _export(svg_path, preview, renderer)
+            if not ok:
+                return False, message
+            data = probe_png(preview)
+            if data.get("blank_or_corrupt") or (data["probe_status"] != "ok" and
+                    not data.get("reason","").startswith("unsupported PNG mode")):
+                return False, "invalid or blank render, previous preview preserved"
+            preview.replace(png_path)
+            return True, message
+    except OSError as exc:
+        return False, f"cannot save render: {exc}"
+
+
+def _export(svg_path, png_path, renderer):
     cwd, svg_name, png_abs = str(svg_path.parent.resolve()), svg_path.name, str(png_path.resolve())
     cmds = {"cairosvg": [sys.executable, "-B", "-c", f"import cairosvg; cairosvg.svg2png(url={svg_name!r}, write_to={png_abs!r})"],
             "rsvg-convert": ["rsvg-convert", svg_name, "-o", png_abs], "inkscape": ["inkscape", svg_name, "--export-type=png", f"--export-filename={png_abs}"],

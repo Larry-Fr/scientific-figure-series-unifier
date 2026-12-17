@@ -1,66 +1,50 @@
 ---
 name: scientific-figure-series-unifier
-description: 科研绘图系列图的素材复用与风格统一 Skill。指导 AI 探测输入图稿、素材与参考图及 output_contract，统一对象画法、图标、配色与 CJK 安全字体，支持新增与替换图稿的只读继承，交付可编辑 SVG、按需 PNG 预览、可复用配置与合法 result.json。
+description: 统一一组科研插图，复用指定图标、素材和参考样式，支持保留、增补及替换单图。核对实际素材归属、科学文字、方向与数量，交付可编辑 SVG、按需 PNG、可复用的阶段映射与样式配置及 result.json。
 ---
 
-# 科研绘图：系列图素材与风格统一
+# 科研系列图的素材与风格统一
 
-## 一、核心防错红线
-1. **禁止私有图形 DSL 编译器**：`style_config.json` 仅存视觉参数，`asset_mapping.json` 仅存素材台账与科学结构锁；严禁重复手写 `nodes`/`edges` 坐标与拓扑编译器。
-2. **禁止手吐 Base64**：SVG 引用位图一律写相对路径 `href="assets/..."`，严禁在上下文直接生成 Base64；交由 `audit --inline-assets` 自动内联 `≤256 KB` 小图。
-3. **禁止伪造或清空已有产物**：缺渲染器或输入素材缺失时，绝不伪造替代图或清空已有 `.svg` 路径，必须保留真实产物并标 `"partial"`。
-4. **修复上限 ≤ 2 轮**：`audit` 发现 `[ERROR]` 最多局部修复 2 轮；受客观沙盒环境阻塞时按 `FORMAT.md` 诚实降级落盘。
+目标是让读者在不同图里认出同一对象，也能看清真正变化的条件。以当前任务和原始材料为准，未给出的实验结论、数值和缺失器件不得补造。
 
-| 关键路径 / 状态 | Harbor 容器约定 | 说明 |
-| :--- | :--- | :--- |
-| Skill 挂载根目录 | `/skills/weekly-skill` | 包含 `SKILL.md`、`FORMAT.md`、`scripts/`、`references/` |
-| 运行时输入 | `/input/case.json`、`task.md` | 异构契约与案例要求 |
-| 工作与输出目录 | `/app/work` → `/app/output/result.json` | 产物路径相对 `result.json` 所在目录解析 |
-| 状态取值 | `"success"` / `"partial"` / `"needs_review"` | 遇阻塞诚实降级并填写 `limits`/`uncertainty` |
+## 1. 先确定哪几幅要动
 
-## 二、四步确定性流水线
+读完整的 `task.md`、`case.json` 及其 `output_contract`。在 Harbor 中运行下列命令，本地用实际路径替换。
 
-### Step 1：环境与输入探底（`inspect`）
-- **交付要求**：
-  - 执行探底命令：
-    `python3 -B /skills/weekly-skill/scripts/fig_kit.py inspect --input /input/case.json --workdir /app/work`
-    （本地调试可用相对路径 `python3 -B scripts/fig_kit.py inspect --input <case.json>`）。
-  - 读取返回的 `case_id`、`task_mode`、`output_contract`、`figures`、`assets`、`reference_styles`、`existing_configs`（含摘要）、`inferred_style_baseline`、`constraints` 及 `env`（含 `resources_yaml_excerpt` 与 `image_env_keys`）。
-- **事实边界**：
-  - 仅以 `inspect` 实测的文件存在性、PNG 统计色板/尺寸及 `resources_yaml_excerpt` 工具列表为准；若容器已配置生图模型/API，严禁跳过不调用。
-  - 若非 PNG 参考图返回 `probe_status: "skipped"`，严禁脑补未测出的配色或布局。
-- **异常处理**：
-  - 声明素材 `exists: false` 时立即登记缺口，绝不伪造文件。
-  - `env.best_renderer` 为 `null` 时记录“无 PNG 渲染器”，提前按诚实降级分支规划交付。
+```sh
+KIT=/skills/weekly-skill/scripts/fig_kit.py
+python3 -B "$KIT" inspect --input /input/case.json --workdir /app/work --brief
+```
 
-### Step 2：契约对齐与双配置锁定
-- **交付要求**：
-  - 完整读取同目录 `FORMAT.md` 与 `references/svg_style_rules.md`。
-  - 若 `output_contract` 指定配置键名或文件名（如 `style_manifest.json`、`asset_to_stage_mapping`），100% 优先服从；未指定时默认落盘 `style_config.json` 与 `asset_mapping.json`。
-  - 锁定画布宽高/方向、CJK 安全字体栈、主辅色板、描边圆角及每图 `expected_node_count`/`used_assets`/`preserved_texts`；**视觉参数优先继承 `inferred_style_baseline`（已有配置 > `mandatory_colors` > 参考图实测 > 既有图稿），严禁有参考图或旧图时照抄默认蓝 `#2563EB`**。
-- **事实边界**：
-  - 当 `task_mode` 为 `incremental_add_or_replace` 或存在 `existing_configs` 时，既有视觉参数与旧实体映射**只读冻结**，仅允许追加新科学实体（Append-Only）。
-- **异常处理**：
-  - 若参考图配色与 `case.json` 的 `mandatory_colors` 冲突，以 `mandatory_colors` 为硬约束并保留全部原文科学标签与单位（`%`、`℃`、`μ`、上下标）。
+- 从 `figures`、`assets`、`reference_styles`、`existing_configs` 定位原件。先看审定稿和最拥挤的一张，读取已有配置。需要原文字、引用、探测细节时去掉 `--brief`。摘要无法代替原件。
+- 按图号区分保留、替换、新增、排除。保留图直接复制，替换图以当前稿为准。输入只读，输出在 `/app/output`，临时代码在 `/app/work`。不得把原件当输出改写。
+- 看 `env`、实际挂载的工具和 `environment/resources.yaml`。工具名或环境变量名只能提示可能的能力。区分源文件缺失、解析不支持和工具运行失败。
+- 先列清交付字段、文件名、状态枚举和预览要求。直接使用案例格式。未规定时采用 [FORMAT.md](FORMAT.md) 的默认示例，不创建额外的绘图中间格式。
+- 收到一套待返修的成品时，先在副本运行第 4 步的只读审计。以原稿、指定素材和确认过的样式为准，逐图定位差异。即使审计通过，也要比对图标本体、连线和可搬迁的素材副本。只改有证据的问题。
 
-### Step 3：原生可编辑 SVG 合成与素材复用
-- **交付要求**：
-  - 合成或统一全系列可编辑 `.svg`：设置完整 `viewBox`、`<defs>` 共享 `<symbol>` 与 `<marker>` 统一箭头库，并在复用对象/节点上附加 `data-asset-id` 与 `data-node-id`；严格遵守 `svg_style_rules.md` 防重叠与统一栅格准则。
-  - 外部 `.svg` 素材合并时按 `references/svg_style_rules.md` 加唯一前缀（可用 `inspect` 返回的 `safe_prefix`）隔离 `.cls-*`/`.st*` 与 `id`。
-  - 当 `inspect` 证实 `env.image_gen_tools` 或 `env.image_env_keys` 非空且存在非几何插画缺口时，按 `Asset-first + Style-lock + Vector Overlay` 生成无文字纯底原子素材存入 `assets/` 并跨图复用（若案例要求整图风格迁移则固化 `prompt_style_lock`）；无生图工具环境以原生可编辑 SVG 合成即属正常完成态。
-- **事实边界**：
-  - 严禁跨图擅自更改主字体族、流向（LR/TB）或遗漏 `preserved_texts`。
-- **异常处理**：
-  - 沙盒缺少目标商业字体时，应用 `env.recommended_font_family` 作为安全回退字体栈。
-  - 确认同文档内无重复 `id` 及悬空 `<use>`/`url(#)` 引用。
+## 2. 把参考图变成可复用的画法
 
-### Step 4：硬审计、语义复核与诚实落盘
-- **交付要求**：
-  - 执行硬审计：
-    `python3 -B /skills/weekly-skill/scripts/fig_kit.py audit --input <case.json> --output <result.json> --render --inline-assets`
-  - 逐项核对 `FORMAT.md` 末尾语义复核清单后写入最终 `result.json`。
-- **事实边界**：
-  - 仅当 `audit` 返回退出码 `0`、0 条 `[ERROR]` 且契约要求的全部产物（含要求时的合法 PNG）均在磁盘有效存在，方可置 `status: "success"`。
-- **异常处理**：
-  - `audit` 返回 `1` 时仅针对 `[ERROR]`（含纯白/坏图 PNG）做局部修补，并优先处理高危文本重叠/越界（`Check 17`）与跨图漂移（`Check 18`）`[WARN]`（最多 2 轮）。
-  - 若因沙盒缺渲染器导致 PNG 无法生成，或案例输入素材本身缺失，保留全部真实 SVG 与配置路径，置 `status: "partial"` 并填实 `limits`/`uncertainty` 后重跑 `audit` 确认返回 `0`。
+- 先服从明确的硬约束和已审定规则，再参考样张，最后从旧稿取证。`inferred_style_baseline` 是候选色和画布线索，不能覆盖逐图流向、固定坐标或科学配色。冲突无法消解时记录待核项。
+- 对照样张的主体边界、标题基线、图标尺度、字体和端点。看 SVG 实际填色或 PNG 的 `color_regions` 面积与位置。样张只用小色块点题时保留大块留白，别给每一步铺满底色。样张用实色分区时保留分区。分散同色区域的合并边界不代表实心矩形。
+- 将图标放回整图看配色。允许改色时，只在共享符号副本中将装饰色映射到系列色，并在样式配置记录对应关系。保留图标形状、科学编码色和已审定颜色。用途不明时保留原色并注明。
+- 如果布局已定，直接沿用底稿，替换对应组件。流程图才按阶段排布。仪器、剖面、机理图保留相对位置、旋转、插图、端口、支路和原有无向连接，不套等宽卡片或强加箭头。
+- 先做好最难的一幅，再复用同一组背景、标题、符号、锚点和字号。缩到论文实际展示宽度并排看，正文与上下标能读，数值和单位成组，图标紧邻其所属对象。长标签按语义用 `tspan` 换行。连接线从真实端点出发，避让文字，箭头落在终点前的空隙。
+
+## 3. 从同一次放置得到图稿和映射
+
+- 放置图标时同步写入图号、阶段、指定素材和原文。阶段号只在所属图内唯一。重复使用也逐次登记。整图换同类器件就更新共享符号，单次替换则另建符号，只改对应实例和映射。
+- 对外部 SVG 优先用 [素材规则及调用示例](references/svg_style_rules.md) 中的 `add_symbol`，同一幅图只导入一次，用 `use` 重复放置。阶段组用 `data-node-id`，实际图标用 `data-asset-id`。保留图不用为补标记重写。位图写相对路径，交给工具内联，禁止手写 Base64。
+- 素材、颜色用途、字体与样式由已确认配置继承。只追加新实体，只有明确要求变更的对象才更新。把退役实例从生效映射中移除，保留未变对象。需要可搬迁时随输出附上原始素材和相对路径，验证移走输入目录后仍可替换。
+- 任务要求调用生图模型时先确认可用接口。给定图标直接复用。对确需生成的对象，按[生图与位图规则](references/svg_style_rules.md)固定参考、画风和比例，生成一次并跨图引用，以矢量层承载科学文字、连线和数值。无工具时按案例允许的方式合成可编辑 SVG，披露未完成的必需步骤。
+
+## 4. 只对明确的错误返工
+
+先写真实的配置和 `result.json` 草稿，列全图号、SVG 及要求生成的 PNG 路径。只在交付副本上运行。
+
+```sh
+python3 -B "$KIT" audit --input /input/case.json --output /app/output/result.json --render --inline-assets
+```
+
+- 看 `errors`、`warnings` 和 `series_matrix`。优先修漏图、数值或单位变化、素材错配、坏图和断链，最多两轮。字号、几何框及跨图漂移是线索，回看成图再决定。审计不能证明图形正确或没有遮挡。
+- 有预览能力时打开最终图稿，逐图沿实际连接从起点走到终点。核对主体、实验条件、正负号、上下标、比较方向、图标朝向、裁切和重复次数，再从映射反查一处重复使用的素材。不能看图时如实说明。
+- 必需产物齐全、审计退出 0 且复核通过后才报告成功。遇缺件、渲染失败或无法确认时保留可用成果，按契约填具体图号、阶段、来源与限制。若允许加注，在缺件处标明原因。写完最终状态后去掉两个修改参数再运行一次只读 `audit`。
